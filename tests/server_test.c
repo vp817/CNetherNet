@@ -24,10 +24,19 @@
  */
 
 #include <nethernet/nn_peer.h>
+#include <signal.h>
 #include <stdlib.h>
 #include <stdio.h>
 
-int main()
+static volatile sig_atomic_t running = 1;
+
+static void on_signal(int sig)
+{
+	(void)sig;
+	running = 0;
+}
+
+int main(void)
 {
 	puts("Starting up NetherNet...");
 
@@ -48,8 +57,10 @@ int main()
 	}
 
 	puts("NetherNet startup success.");
+	signal(SIGINT, on_signal);
+	signal(SIGTERM, on_signal);
 
-	while (true) {
+	while (running) {
 		nn_update_cycle(nn);
 
 		NetherNetEvent ev;

@@ -46,6 +46,8 @@ typedef atomic_size_t nn_atomic_size;
 #define NN_MAX_MESSAGE_SIZE 262144
 #define NN_MAX_REASSEMBLY_SIZE (8 * 1024 * 1024)
 #define NN_HANDSHAKE_TIMEOUT_SEC 15
+#define NN_MAX_GATHERING_MS 3000
+#define NN_DRAIN_TIMEOUT_MS 3000
 #define NN_OPERATOR_TOKEN_TTL_SEC (30LL * 24 * 60 * 60)
 #define NN_TOKEN_CLOCK_LEEWAY_SEC 60
 #define NN_MAX_ADVERTISE_ADDRESSES 8
@@ -56,11 +58,20 @@ typedef atomic_size_t nn_atomic_size;
 #define NN_DEFAULT_MAX_PENDING 256
 #define NN_DEFAULT_MAX_PENDING_PER_IP 8
 #define NN_DEFAULT_MAX_CONNECTIONS_PER_IP 32
+#define NN_DEFAULT_MAX_MESSAGES_PER_SEC 1000
+#define NN_LAN_DEFAULT_PORT 7551
 #define NN_MAX_QUEUED_BYTES_PER_CONN (16 * 1024 * 1024)
 #define NN_MAX_QUEUED_BYTES_TOTAL (256 * 1024 * 1024)
 #define NN_MAX_SEND_BUFFERED (32 * 1024 * 1024)
 #define NN_MAX_REMOTE_CANDIDATES 32
 #define NN_MAX_INBOUND_BUFFERED_TOTAL (256 * 1024 * 1024)
+#define NN_CONN_BUCKETS 4096
+#define NN_SIGNAL_BUCKETS 256
+#define NN_IP_BUCKETS 4096
+#define NN_ACCEPT_BUCKETS 1024
+#define NN_LAN_BUCKETS 256
+#define NN_LAN_BURST 100
+#define NN_LAN_PER_SEC 20
 #define NN_HTTP_MAX_CONNECTIONS 1024
 #define NN_HTTP_MAX_CONNECTIONS_PER_IP 16
 #define NN_HTTP_MAX_RESPONSE_SIZE (256 * 1024)
@@ -75,6 +86,9 @@ typedef atomic_size_t nn_atomic_size;
 #endif
 #ifndef NN_KEYS_REFRESH_MIN_GAP_MS
 #define NN_KEYS_REFRESH_MIN_GAP_MS (5ULL * 60 * 1000)
+#endif
+#ifndef NN_KEYS_FIRST_FETCH_GAP_MS
+#define NN_KEYS_FIRST_FETCH_GAP_MS (30ULL * 1000)
 #endif
 #define NN_HTTP_CONN_LIFETIME_MS 30000
 
@@ -103,7 +117,8 @@ typedef enum
 	NN_WEBRTC_FAIL,
 	NN_TIMEOUT,
 	NN_TLS_FAIL,
-	NN_CA_STORE_FAIL
+	NN_CA_STORE_FAIL,
+	NN_SIGNALING_FAIL
 } NetherNetResult;
 
 typedef enum
@@ -159,18 +174,19 @@ typedef struct
 	const char *advertise_addresses;
 	const char *trusted_proxies;
 	const char *real_ip_header;
+	int max_messages_per_sec;
 
 	char *_server_information;
-	char *_tls_cert;
-	char *_tls_key;
 	void *_ca_store;
 	char (*_advertise)[48];
 	size_t _advertise_count;
 	void *_proxies;
 	size_t _proxy_count;
 
-	nn_mutex_t _mg_mgr_mtx;
-	struct mg_mgr *_mg_mgr;
+	nn_mutex_t _http_mtx;
+	struct NnHttpServer *_http;
+	struct NnLan *_lan;
+	struct NnSignaling *_signaling;
 	bool _initialized;
 	bool _listening;
 	volatile bool _worker_running;
@@ -185,7 +201,14 @@ typedef struct
 
 	nn_mutex_t _conns_mtx;
 	NetherNetConnection *_conns;
+	NetherNetConnection *_conn_buckets[NN_CONN_BUCKETS];
+	NetherNetConnection *_signal_buckets[NN_SIGNAL_BUCKETS];
+	NetherNetConnection *_unanswered;
 	uint64_t _next_connection_id;
+
+	nn_mutex_t _limits_mtx;
+	int _pending;
+	struct NnIpCount *_ip_buckets[NN_IP_BUCKETS];
 
 	nn_mutex_t _events_mtx;
 	NetherNetEvent *_events_head;
@@ -198,7 +221,7 @@ typedef struct
 		uint64_t key;
 		double tokens;
 		uint64_t last_ms;
-	} _accept_buckets[1024];
+	} _accept_buckets[NN_ACCEPT_BUCKETS], _lan_buckets[NN_LAN_BUCKETS];
 
 	nn_mutex_t _acl_mtx;
 	IVec _banned_names;
@@ -228,6 +251,37 @@ bool nn_update_cycle(NetherNet *nn);
 
 bool nn_set_server_information(NetherNet *nn, const char *json);
 
+NetherNetResult nn_lan_start(NetherNet *nn, uint16_t port);
+void nn_lan_stop(NetherNet *nn);
+
+typedef enum
+{
+	NN_SIGNALING_WEBSOCKET,
+	NN_SIGNALING_JSON_RPC
+} NetherNetSignalingType;
+
+typedef enum
+{
+	NN_SIGNALING_OFF,
+	NN_SIGNALING_CONNECTING,
+	NN_SIGNALING_CONNECTED,
+	NN_SIGNALING_UNAUTHORIZED,
+	NN_SIGNALING_DISCONNECTED
+} NetherNetSignalingStatus;
+
+typedef struct
+{
+	NetherNetSignalingType type;
+	const char *url;
+	const char *token;
+	const char *network_id;
+	int ping_interval_ms;
+} NetherNetSignalingConfig;
+
+NetherNetResult nn_signaling_start(NetherNet *nn, const NetherNetSignalingConfig *config);
+void nn_signaling_stop(NetherNet *nn);
+NetherNetSignalingStatus nn_signaling_status(NetherNet *nn);
+
 bool nn_poll_event(NetherNet *nn, NetherNetEvent *out);
 void nn_free_event(NetherNetEvent *ev);
 
@@ -249,6 +303,8 @@ typedef struct
 	const char *expected_fingerprint;
 	bool allow_missing_identity;
 	int timeout_ms;
+	const NetherNetSignalingConfig *signaling;
+	const char *server_network_id;
 } NetherNetClientConfig;
 
 char *nn_query(NetherNet *nn, const char *url);

@@ -33,7 +33,41 @@ jobs:
 
       - name: Test
         working-directory: build
-        run: timeout 120 ./ClientTest
+        run: |
+          for t in ClientTest DrainTest HttpTest SignalingTest LanTest XboxTest; do
+            echo "== $t"
+            timeout 120 ./$t
+          done
+
+  macos:
+    name: Library - macOS (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel]
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+
+      - name: Install OpenSSL
+        run: brew list openssl@3 > /dev/null 2>&1 || brew install openssl@3
+
+      - name: Build
+        run: |
+          cmake -S . -B build -DBUILD_NETHERNET_TESTS=TRUE -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel
+
+      - name: Test
+        working-directory: build
+        timeout-minutes: 10
+        run: |
+          for t in ClientTest DrainTest HttpTest SignalingTest LanTest XboxTest; do
+            echo "== $t"
+            ./$t
+          done
 
   windows:
     name: Library - Windows
@@ -60,8 +94,11 @@ jobs:
         shell: pwsh
         working-directory: build/Release
         run: |
-          ./ClientTest.exe
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($t in 'ClientTest', 'DrainTest', 'HttpTest', 'SignalingTest', 'LanTest', 'XboxTest') {
+            Write-Output "== $t"
+            & "./$t.exe"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
   package:
     name: Package ${{ matrix.name }}
@@ -76,6 +113,13 @@ jobs:
             os: ubuntu-22.04-arm
           - name: windows-x64
             os: windows-2022
+          - name: macos-arm64
+            os: macos-15
+          - name: macos-x86_64
+            os: macos-15-intel
+
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
 
     steps:
       - uses: actions/checkout@v5
@@ -87,6 +131,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential cmake libssl-dev
+
+      - name: Install OpenSSL (macOS)
+        if: runner.os == 'macOS'
+        run: brew list openssl@3 > /dev/null 2>&1 || brew install openssl@3
 
       - name: Install OpenSSL (Windows)
         if: runner.os == 'Windows'
@@ -113,7 +161,6 @@ jobs:
           mkdir -p $PKG/include/nethernet $PKG/lib $PKG/licenses
           cp nethernet/nn_peer.h nethernet/nn_thread.h nethernet/nn_ivec.h $PKG/include/nethernet/
           cp LICENSE $PKG/licenses/CNetherNet.txt
-          cp third_party/mongoose/LICENSE $PKG/licenses/mongoose.txt
           cp third_party/libdatachannel/LICENSE $PKG/licenses/libdatachannel.txt
           cp third_party/libdatachannel/deps/libjuice/LICENSE $PKG/licenses/libjuice.txt
           cp third_party/libdatachannel/deps/usrsctp/LICENSE.md $PKG/licenses/usrsctp.txt
@@ -128,6 +175,17 @@ jobs:
           #include <nethernet/nn_peer.h>
           gcc app.c -I<this>/include -L<this>/lib -lnethernet -lssl -lcrypto -lstdc++ -lpthread -lm
           Needs OpenSSL 3 (libssl-dev). libdatachannel inside is C++, so link the C++ runtime (-lstdc++ or build with g++).
+          EOF
+
+      - name: Merge libraries (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          find build -name '*.a' -print0 | xargs -0 libtool -static -o $PKG/lib/libnethernet.a
+          strip -S $PKG/lib/libnethernet.a
+          cat > $PKG/README.txt <<'EOF'
+          #include <nethernet/nn_peer.h>
+          clang app.c -I<this>/include -L<this>/lib -lnethernet -L$(brew --prefix openssl@3)/lib -lssl -lcrypto -lc++
+          Needs OpenSSL 3 (brew install openssl@3). libdatachannel inside is C++, so link the C++ runtime (-lc++).
           EOF
 
       - name: Merge libraries (Windows)
@@ -162,7 +220,7 @@ jobs:
 
   release:
     name: Draft release
-    needs: [linux, windows, package]
+    needs: [linux, windows, macos, package]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-22.04
     permissions:

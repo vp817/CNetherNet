@@ -96,7 +96,8 @@ int nn_ivec_new(IVec *iv, size_t elem_size)
 static size_t iv_probe(const IVec *iv, const void *key, uint64_t h, bool *found)
 {
 	size_t mask = iv->slot_capacity - 1, tomb = SIZE_MAX;
-	for (size_t i = h & mask; ; i = (i + 1) & mask) {
+	size_t i = h & mask;
+	for (size_t n = 0; n <= mask; ++n, i = (i + 1) & mask) {
 		int32_t s = iv->slots[i];
 		if (s == IVEC_EMPTY) {
 			*found = false;
@@ -113,6 +114,8 @@ static size_t iv_probe(const IVec *iv, const void *key, uint64_t h, bool *found)
 			return i;
 		}
 	}
+	*found = false;
+	return tomb != SIZE_MAX ? tomb : i;
 }
 
 static int iv_rebuild(IVec *iv, size_t new_capacity)
@@ -124,7 +127,7 @@ static int iv_rebuild(IVec *iv, size_t new_capacity)
 	if (!slots) {
 		return -1;
 	}
-	memset(slots, 0xFF, new_capacity * sizeof(*slots));
+	memset(slots, 0xff, new_capacity * sizeof(*slots));
 	size_t mask = new_capacity - 1;
 	for (size_t i = 0; i < iv->len; ++i) {
 		size_t j = iv->hashes[i] & mask;

@@ -88,20 +88,20 @@ static bool fetch_issuer_keys(NetherNet *nn, const char *issuer, JwkEntry *keys,
 		nn_trace("trust issuer failure: was not able to get config");
 		return false;
 	}
-	struct mg_str mg_cfg = mg_str(cfg);
-	char *iss = mg_json_get_str(mg_cfg, "$.issuer");
-	char *juri = mg_json_get_str(mg_cfg, "$.jwks_uri");
+	nn_str config = nn_str_c(cfg);
+	char *iss = nn_json_str(config, "$.issuer");
+	char *juri = nn_json_str(config, "$.jwks_uri");
 	free(cfg);
 	if (!iss || !juri || strcmp(iss, issuer) != 0 || strncmp(juri, "https://", 8) != 0) {
 		nn_trace("trust issuer failure: bad openid configuration");
-		mg_free(iss);
-		mg_free(juri);
+		free(iss);
+		free(juri);
 		return false;
 	}
-	mg_free(iss);
+	free(iss);
 
 	char *jwks = nn_http_get(nn, juri);
-	mg_free(juri);
+	free(juri);
 	if (!jwks) {
 		nn_trace("trust issuer failure: unable to get jwks");
 		return false;
@@ -112,22 +112,22 @@ static bool fetch_issuer_keys(NetherNet *nn, const char *issuer, JwkEntry *keys,
 	for (int i = 0; count < 16; ++i) {
 		char path[32];
 		snprintf(path, sizeof(path), "$.keys[%d].kid", i);
-		char *kid = mg_json_get_str(mg_str(jwks), path);
+		char *kid = nn_json_str(nn_str_c(jwks), path);
 		if (!kid) {
 			break;
 		}
 		snprintf(path, sizeof(path), "$.keys[%d].n", i);
-		char *n = mg_json_get_str(mg_str(jwks), path);
+		char *n = nn_json_str(nn_str_c(jwks), path);
 		snprintf(path, sizeof(path), "$.keys[%d].e", i);
-		char *e = mg_json_get_str(mg_str(jwks), path);
+		char *e = nn_json_str(nn_str_c(jwks), path);
 		EVP_PKEY *key = n && e ? nn_rsa_from_jwk(n, e) : NULL;
 		if (key) {
 			snprintf(fetched[count].kid, sizeof(fetched[count].kid), "%s", kid);
 			fetched[count++].key = key;
 		}
-		mg_free(kid);
-		mg_free(n);
-		mg_free(e);
+		free(kid);
+		free(n);
+		free(e);
 	}
 	free(jwks);
 
@@ -196,8 +196,20 @@ bool nn_refresh_issuer(NetherNet *nn, const char *issuer)
 	}
 	issuers_unlock();
 	free_keys(old, old_count);
+	if (!ptr) {
+		free_keys(keys, key_count);
+		return nn_trust_issuer(nn, issuer);
+	}
 	free_keys(keys, key_count);
-	return ptr != NULL;
+	return true;
+}
+
+bool nn_issuer_trusted(const char *issuer)
+{
+	issuers_lock();
+	bool known = find_issuer_locked(issuer) != NULL;
+	issuers_unlock();
+	return known;
 }
 
 EVP_PKEY *nn_find_key(const char *iss, const char *kid)
@@ -217,8 +229,8 @@ EVP_PKEY *nn_find_key(const char *iss, const char *kid)
 EVP_PKEY *nn_rsa_from_jwk(const char *raw_n, const char *raw_e)
 {
 	unsigned char n[1024], e[16];
-	size_t nl = mg_base64url_decode(raw_n, strlen(raw_n), (char *)n, sizeof(n));
-	size_t el = mg_base64url_decode(raw_e, strlen(raw_e), (char *)e, sizeof(e));
+	size_t nl = nn_base64url_decode(raw_n, strlen(raw_n), n, sizeof(n));
+	size_t el = nn_base64url_decode(raw_e, strlen(raw_e), e, sizeof(e));
 	if (!nl || !el) {
 		return NULL;
 	}
@@ -246,54 +258,54 @@ EVP_PKEY *nn_rsa_from_jwk(const char *raw_n, const char *raw_e)
 	return pkey;
 }
 
-int nn_extract_jwt_raw(struct mg_str _mg_str, struct mg_str *header, struct mg_str *payload, struct mg_str *signature)
+static NnIdentityError nn_extract_jwt_raw(nn_str token, nn_str *header, nn_str *payload, nn_str *signature)
 {
-	if (!mg_span(_mg_str, header, &_mg_str, '.')) {
-		return 1;
+	if (!nn_str_split(token, '.', header, &token)) {
+		return NN_IDENTITY_WRONG_PARTS;
 	}
-	if (!mg_span(_mg_str, payload, signature, '.')) {
-		return 2;
+	if (!nn_str_split(token, '.', payload, signature)) {
+		return NN_IDENTITY_WRONG_PARTS;
 	}
-	return 0;
+	return NN_IDENTITY_OK;
 }
 
-int nn_extract_jwt(struct mg_str _mg_str, struct mg_str *header, struct mg_str *payload, struct mg_str *signature)
+NnIdentityError nn_extract_jwt(nn_str token, nn_str *header, nn_str *payload, nn_str *signature)
 {
-	int error = nn_extract_jwt_raw(_mg_str, header, payload, signature);
+	NnIdentityError error = nn_extract_jwt_raw(token, header, payload, signature);
 	if (error) {
 		return error;
 	}
 	if (!header->len || !payload->len || !signature->len) {
-		return 3;
+		return NN_IDENTITY_WRONG_PARTS;
 	}
 	return error;
 }
 
-int nn_extract_jws(struct mg_str _mg_str, struct mg_str *header, struct mg_str *payload, struct mg_str *signature)
+NnIdentityError nn_extract_jws(nn_str token, nn_str *header, nn_str *payload, nn_str *signature)
 {
-	int error = nn_extract_jwt_raw(_mg_str, header, payload, signature);
+	NnIdentityError error = nn_extract_jwt_raw(token, header, payload, signature);
 	if (error) {
 		return error;
 	}
 	if (!header->len || payload->len || !signature->len) {
-		return 3;
+		return NN_IDENTITY_WRONG_PARTS;
 	}
 	return error;
 }
 
-EVP_PKEY *nn_cpk_from_jwk(struct mg_str tkn_payload)
+EVP_PKEY *nn_cpk_from_jwk(nn_str tkn_payload)
 {
 	EVP_PKEY *cpk = NULL;
 	EVP_PKEY_CTX *vctx = NULL;
 	unsigned char der[256];
 
-	char *b64 = mg_json_get_str(tkn_payload, "$.cpk");
+	char *b64 = nn_json_str(tkn_payload, "$.cpk");
 	if (!b64) {
 		return NULL;
 	}
 
-	size_t der_len = mg_base64_decode(b64, strlen(b64), (char *)der, sizeof(der));
-	mg_free(b64);
+	size_t der_len = nn_base64_decode(b64, strlen(b64), der, sizeof(der));
+	free(b64);
 	if (!der_len) {
 		return NULL;
 	}
@@ -319,85 +331,85 @@ EVP_PKEY *nn_cpk_from_jwk(struct mg_str tkn_payload)
 	return cpk;
 }
 
-int nn_validate_game_server_token(struct mg_str tkn, struct mg_str tkn_header, struct mg_str tkn_payload, struct mg_str tkn_signature, PlayerIdentity *identity, EVP_PKEY **cpk_out)
+NnIdentityError nn_validate_game_server_token(nn_str tkn, nn_str tkn_header, nn_str tkn_payload, nn_str tkn_signature, PlayerIdentity *identity, EVP_PKEY **cpk_out)
 {
 	*cpk_out = NULL;
-	int error;
-	char hdr_buf[512], pld_buf[2048], sig_buf[512];
+	NnIdentityError error;
+	char hdr_buf[1024], pld_buf[8192], sig_buf[1024];
 	char *xid = NULL, *xname = NULL;
-	struct mg_str decoded_hdr = { hdr_buf, sizeof(hdr_buf) };
-	struct mg_str decoded_pld = { pld_buf, sizeof(pld_buf) };
-	struct mg_str decoded_sig = { sig_buf, sizeof(sig_buf) };
+	nn_str decoded_hdr = { hdr_buf, sizeof(hdr_buf) };
+	nn_str decoded_pld = { pld_buf, sizeof(pld_buf) };
+	nn_str decoded_sig = { sig_buf, sizeof(sig_buf) };
 	size_t decoded_sig_len;
 	EVP_MD_CTX *md = NULL;
 	EVP_PKEY *cpk = NULL;
 	EVP_PKEY *key = NULL;
 
-	size_t decoded_hdr_len = mg_base64url_decode(tkn_header.buf, tkn_header.len, decoded_hdr.buf, decoded_hdr.len);
+	size_t decoded_hdr_len = nn_base64url_decode(tkn_header.buf, tkn_header.len, decoded_hdr.buf, decoded_hdr.len);
 	if (!decoded_hdr_len) {
-		return 1;
+		return NN_IDENTITY_BAD_ENCODING;
 	}
 	decoded_hdr.len = decoded_hdr_len;
 
-	size_t decoded_pld_len = mg_base64url_decode(tkn_payload.buf, tkn_payload.len, decoded_pld.buf, decoded_pld.len);
+	size_t decoded_pld_len = nn_base64url_decode(tkn_payload.buf, tkn_payload.len, decoded_pld.buf, decoded_pld.len);
 	if (!decoded_pld_len) {
-		return 2;
+		return NN_IDENTITY_BAD_ENCODING;
 	}
 	decoded_pld.len = decoded_pld_len;
-	if (!(decoded_sig_len = mg_base64url_decode(tkn_signature.buf, tkn_signature.len, decoded_sig.buf, decoded_sig.len))) {
-		return 3;
+	if (!(decoded_sig_len = nn_base64url_decode(tkn_signature.buf, tkn_signature.len, decoded_sig.buf, decoded_sig.len))) {
+		return NN_IDENTITY_BAD_ENCODING;
 	}
 
-	char *alg = mg_json_get_str(decoded_hdr, "$.alg");
-	char *kid = mg_json_get_str(decoded_hdr, "$.kid");
-	char *iss = mg_json_get_str(decoded_pld, "$.iss");
-	char *aud = mg_json_get_str(decoded_pld, "$.aud");
+	char *alg = nn_json_str(decoded_hdr, "$.alg");
+	char *kid = nn_json_str(decoded_hdr, "$.kid");
+	char *iss = nn_json_str(decoded_pld, "$.iss");
+	char *aud = nn_json_str(decoded_pld, "$.aud");
 	double exp = 0;
+	if (alg && strcmp(alg, "RS256")) {
+		error = NN_IDENTITY_WRONG_ALGORITHM;
+		goto done;
+	}
 	if (!alg || !kid || !iss || !aud) {
-		error = 4;
+		error = NN_IDENTITY_MISSING_FIELD;
 		goto done;
 	}
-	if (strcmp(alg, "RS256")) {
-		error = 5;
-		goto done;
-	}
-	if (!mg_json_get_num(decoded_pld, "$.exp", &exp) || !exp_valid(exp)) {
-		error = 6;
+	if (!nn_json_num(decoded_pld, "$.exp", &exp) || !exp_valid(exp)) {
+		error = NN_IDENTITY_EXPIRED;
 		goto done;
 	}
 	if (strcmp(aud, "api://auth-minecraft-services/multiplayer")) {
-		error = 7;
+		error = NN_IDENTITY_WRONG_AUDIENCE;
 		goto done;
 	}
 
 	key = nn_find_key(iss, kid);
 	if (!key) {
-		error = NN_TOKEN_UNKNOWN_KEY;
+		error = NN_IDENTITY_UNKNOWN_KEY;
 		goto done;
 	}
 
 	size_t signed_len = tkn_header.len + 1 + tkn_payload.len;
 	md = EVP_MD_CTX_new();
 	if (!md || EVP_DigestVerifyInit(md, NULL, EVP_sha256(), NULL, key) != 1) {
-		error = 9;
+		error = NN_IDENTITY_OPENSSL_FAIL;
 		goto done;
 	}
 
 	if (EVP_DigestVerify(md, (const unsigned char *)decoded_sig.buf, decoded_sig_len, (unsigned char *)tkn.buf, signed_len) != 1) {
-		error = 10;
+		error = NN_IDENTITY_BAD_SIGNATURE;
 		goto done;
 	}
 
 	cpk = nn_cpk_from_jwk(decoded_pld);
 	if (!cpk) {
-		error = 11;
+		error = NN_IDENTITY_BAD_CPK;
 		goto done;
 	}
 
-	xid = mg_json_get_str(decoded_pld, "$.xid");
-	xname = mg_json_get_str(decoded_pld, "$.xname");
+	xid = nn_json_str(decoded_pld, "$.xid");
+	xname = nn_json_str(decoded_pld, "$.xname");
 	if (!xid || !xname || strlen(xid) >= sizeof(identity->xid) || strlen(xname) >= sizeof(identity->xname)) {
-		error = 12;
+		error = NN_IDENTITY_BAD_PLAYER;
 		goto done;
 	}
 	snprintf(identity->xid, sizeof(identity->xid), "%s", xid);
@@ -406,24 +418,25 @@ int nn_validate_game_server_token(struct mg_str tkn, struct mg_str tkn_header, s
 	*cpk_out = cpk;
 	cpk = NULL;
 
-	error = 0;
+	error = NN_IDENTITY_OK;
 
 done:
 	EVP_MD_CTX_free(md);
 	EVP_PKEY_free(key);
-	mg_free(alg);
-	mg_free(kid);
-	mg_free(iss);
-	mg_free(aud);
+	free(alg);
+	free(kid);
+	free(iss);
+	free(aud);
 	EVP_PKEY_free(cpk);
-	mg_free(xid);
-	mg_free(xname);
+	free(xid);
+	free(xname);
 	return error;
 }
 
-int nn_verify_fingerprints_jws(struct mg_str hdr_b64, struct mg_str sig_b64, const char *payload, size_t payload_len, EVP_PKEY *cpk)
+NnIdentityError nn_verify_fingerprints_jws(nn_str hdr_b64, nn_str sig_b64, const char *payload, size_t payload_len, EVP_PKEY *cpk)
 {
-	int error = 0, der_len = 0;
+	NnIdentityError error = NN_IDENTITY_OK;
+	int der_len = 0;
 	char hdr_json[256] = {0}, *alg = NULL, *input = NULL;
 	unsigned char raw[128] = {0}, *der = NULL, *p = NULL;
 	ECDSA_SIG *es = NULL;
@@ -432,36 +445,36 @@ int nn_verify_fingerprints_jws(struct mg_str hdr_b64, struct mg_str sig_b64, con
 	size_t hdr_len = 0, enc_cap = 0, enc_len = 0, input_len = 0;
 
 	if (hdr_b64.len == 0 || hdr_b64.len > sizeof(hdr_json) || sig_b64.len != 128 || !cpk) {
-		return 1;
+		return NN_IDENTITY_INVALID_ARGS;
 	}
 
-	hdr_len = mg_base64url_decode(hdr_b64.buf, hdr_b64.len, hdr_json, sizeof(hdr_json));
+	hdr_len = nn_base64url_decode(hdr_b64.buf, hdr_b64.len, hdr_json, sizeof(hdr_json));
 	if (hdr_len == 0) {
-		return 2;
+		return NN_IDENTITY_BAD_ENCODING;
 	}
-	alg = mg_json_get_str(mg_str_n(hdr_json, hdr_len), "$.alg");
+	alg = nn_json_str(nn_str_n(hdr_json, hdr_len), "$.alg");
 	if (!alg || strcmp(alg, "ES384") != 0) {
-		error = 3;
+		error = NN_IDENTITY_WRONG_ALGORITHM;
 		goto done;
 	}
 
 	enc_cap = ((payload_len / 3) + (payload_len % 3 ? 1 : 0)) * 4 + 1;
 	input = (char *) malloc(hdr_b64.len + 1 + enc_cap);
 	if (!input) {
-		error = 4;
+		error = NN_IDENTITY_OUT_OF_MEMORY;
 		goto done;
 	}
 	memcpy(input, hdr_b64.buf, hdr_b64.len);
 	input[hdr_b64.len] = '.';
-	enc_len = mg_base64url_encode((const unsigned char *) payload, payload_len, input + hdr_b64.len + 1, enc_cap);
+	enc_len = nn_base64url_encode(payload, payload_len, input + hdr_b64.len + 1, enc_cap);
 	if (enc_len == 0) {
-		error = 5;
+		error = NN_IDENTITY_BAD_ENCODING;
 		goto done;
 	}
 
 	input_len = hdr_b64.len + 1 + enc_len;
-	if (mg_base64url_decode(sig_b64.buf, sig_b64.len, (char *) raw, sizeof(raw)) != 96) {
-		error = 6;
+	if (nn_base64url_decode(sig_b64.buf, sig_b64.len, raw, sizeof(raw)) != 96) {
+		error = NN_IDENTITY_BAD_ENCODING;
 		goto done;
 	}
 
@@ -469,36 +482,36 @@ int nn_verify_fingerprints_jws(struct mg_str hdr_b64, struct mg_str sig_b64, con
 	r = BN_bin2bn(raw, 48, NULL);
 	s = BN_bin2bn(raw + 48, 48, NULL);
 	if (!es || !r || !s || ECDSA_SIG_set0(es, r, s) != 1) {
-		error = 7;
+		error = NN_IDENTITY_OPENSSL_FAIL;
 		goto done;
 	}
 	r = s = NULL;
 
 	der_len = i2d_ECDSA_SIG(es, NULL);
 	if (der_len <= 0) {
-		error = 8;
+		error = NN_IDENTITY_OPENSSL_FAIL;
 		goto done;
 	}
 
 	der = (unsigned char *)malloc((size_t) der_len);
 	if (!der) {
-		error = 9;
+		error = NN_IDENTITY_OUT_OF_MEMORY;
 		goto done;
 	}
 	p = der;
 	if (i2d_ECDSA_SIG(es, &p) != der_len) {
-		error = 10;
+		error = NN_IDENTITY_OPENSSL_FAIL;
 		goto done;
 	}
 
 	md = EVP_MD_CTX_new();
 	if (!md || EVP_DigestVerifyInit(md, NULL, EVP_sha384(), NULL, cpk) != 1) {
-		error = 11;
+		error = NN_IDENTITY_OPENSSL_FAIL;
 		goto done;
 	}
 
 	if (EVP_DigestVerify(md, der, (size_t) der_len, (const unsigned char *) input, input_len) != 1) {
-		error = 12;
+		error = NN_IDENTITY_BAD_SIGNATURE;
 		goto done;
 	}
 
@@ -509,7 +522,7 @@ done:
 	BN_free(r);
 	BN_free(s);
 	ECDSA_SIG_free(es);
-	mg_free(alg);
+	free(alg);
 	return error;
 }
 
@@ -606,7 +619,7 @@ char *nn_sign_es384_b64url(EVP_PKEY *key, const char *input, size_t input_len)
 	}
 
 	out = (char *)malloc(129);
-	if (out && !mg_base64url_encode(raw, sizeof(raw), out, 129)) {
+	if (out && !nn_base64url_encode(raw, sizeof(raw), out, 129)) {
 		free(out);
 		out = NULL;
 	}
@@ -625,7 +638,7 @@ static char *b64url_alloc(const char *data, size_t len)
 	if (!out) {
 		return NULL;
 	}
-	if (!mg_base64url_encode((const unsigned char *)data, len, out, cap) && len) {
+	if (!nn_base64url_encode(data, len, out, cap) && len) {
 		free(out);
 		return NULL;
 	}
@@ -655,12 +668,13 @@ static bool operator_cpk_json(EVP_PKEY *key, bool cpk_spki, char *out, size_t ou
 			return false;
 		}
 		char b64[256] = {0};
-		size_t n = mg_base64_encode(der, (size_t)der_len, b64, sizeof(b64));
+		size_t b64_len = nn_base64_encode(der, (size_t)der_len, b64, sizeof(b64));
 		OPENSSL_free(der);
-		if (!n) {
+		if (!b64_len) {
 			return false;
 		}
-		return mg_snprintf(out, out_size, "\"%s\"", b64) < out_size;
+		int n = snprintf(out, out_size, "\"%s\"", b64);
+		return n >= 0 && (size_t)n < out_size;
 	}
 
 	unsigned char x[48] = {0}, y[48] = {0};
@@ -676,10 +690,11 @@ static bool operator_cpk_json(EVP_PKEY *key, bool cpk_spki, char *out, size_t ou
 	}
 
 	char x64[72] = {0}, y64[72] = {0};
-	if (!mg_base64url_encode(x, 48, x64, sizeof(x64)) || !mg_base64url_encode(y, 48, y64, sizeof(y64))) {
+	if (!nn_base64url_encode(x, 48, x64, sizeof(x64)) || !nn_base64url_encode(y, 48, y64, sizeof(y64))) {
 		return false;
 	}
-	return mg_snprintf(out, out_size, "{\"crv\":\"P-384\",\"kty\":\"EC\",\"x\":\"%s\",\"y\":\"%s\"}", x64, y64) < out_size;
+	int n = snprintf(out, out_size, "{\"crv\":\"P-384\",\"kty\":\"EC\",\"x\":\"%s\",\"y\":\"%s\"}", x64, y64);
+	return n >= 0 && (size_t)n < out_size;
 }
 
 char *nn_build_identity_envelope(EVP_PKEY *key, const char *fingerprints_json, size_t fingerprints_json_len, const char *token, const char *domain)
@@ -712,21 +727,21 @@ char *nn_build_identity_envelope(EVP_PKEY *key, const char *fingerprints_json, s
 	if (!assertion) {
 		goto done;
 	}
-	mg_snprintf(assertion, assertion_len, "{\\\"fingerprints\\\":\\\"%s\\\",\\\"token\\\":\\\"%s\\\"}", jws, token);
+	snprintf(assertion, assertion_len, "{\\\"fingerprints\\\":\\\"%s\\\",\\\"token\\\":\\\"%s\\\"}", jws, token);
 
 	size_t envelope_cap = strlen(assertion) + strlen(domain) + 96;
 	envelope = (char *)malloc(envelope_cap);
 	if (!envelope) {
 		goto done;
 	}
-	size_t envelope_len = mg_snprintf(envelope, envelope_cap, "{\"assertion\":\"%s\",\"idp\":{\"domain\":\"%s\",\"protocol\":\"default\"}}", assertion, domain);
+	size_t envelope_len = snprintf(envelope, envelope_cap, "{\"assertion\":\"%s\",\"idp\":{\"domain\":\"%s\",\"protocol\":\"default\"}}", assertion, domain);
 	if (envelope_len >= envelope_cap) {
 		goto done;
 	}
 
 	size_t out_cap = ((envelope_len + 2) / 3) * 4 + 1;
 	out = (char *)malloc(out_cap);
-	if (out && !mg_base64_encode((const unsigned char *)envelope, envelope_len, out, out_cap)) {
+	if (out && !nn_base64_encode(envelope, envelope_len, out, out_cap)) {
 		free(out);
 		out = NULL;
 	}
@@ -758,7 +773,7 @@ char *nn_build_server_identity(EVP_PKEY *key, const char *fingerprints_json, siz
 		goto done;
 	}
 	long long iat = (long long)time(NULL);
-	size_t pld_len = mg_snprintf(payload, sizeof(payload), "{\"cpk\":%s,\"exp\":%lld,\"iat\":%lld}", cpk, iat + NN_OPERATOR_TOKEN_TTL_SEC, iat);
+	size_t pld_len = snprintf(payload, sizeof(payload), "{\"cpk\":%s,\"exp\":%lld,\"iat\":%lld}", cpk, iat + NN_OPERATOR_TOKEN_TTL_SEC, iat);
 	if (pld_len >= sizeof(payload)) {
 		goto done;
 	}
@@ -808,35 +823,36 @@ bool nn_public_keys_equal(EVP_PKEY *a, EVP_PKEY *b)
 	return a && b && EVP_PKEY_eq(a, b) == 1;
 }
 
-int nn_verify_es384(EVP_PKEY *key, const char *input, size_t input_len, struct mg_str sig_b64)
+NnIdentityError nn_verify_es384(EVP_PKEY *key, const char *input, size_t input_len, nn_str sig_b64)
 {
 	unsigned char raw[128] = {0}, *der = NULL, *p = NULL;
 	ECDSA_SIG *es = NULL;
 	BIGNUM *r = NULL, *s = NULL;
 	EVP_MD_CTX *md = NULL;
-	int error = 0, der_len = 0;
+	NnIdentityError error = NN_IDENTITY_OK;
+	int der_len = 0;
 
-	if (!key || sig_b64.len != 128 || mg_base64url_decode(sig_b64.buf, sig_b64.len, (char *)raw, sizeof(raw)) != 96) {
-		return 1;
+	if (!key || sig_b64.len != 128 || nn_base64url_decode(sig_b64.buf, sig_b64.len, raw, sizeof(raw)) != 96) {
+		return NN_IDENTITY_INVALID_ARGS;
 	}
 	es = ECDSA_SIG_new();
 	r = BN_bin2bn(raw, 48, NULL);
 	s = BN_bin2bn(raw + 48, 48, NULL);
 	if (!es || !r || !s || ECDSA_SIG_set0(es, r, s) != 1) {
-		error = 2;
+		error = NN_IDENTITY_OPENSSL_FAIL;
 		goto done;
 	}
 	r = s = NULL;
 	der_len = i2d_ECDSA_SIG(es, NULL);
 	if (der_len <= 0 || !(der = (unsigned char *)malloc((size_t)der_len))) {
-		error = 3;
+		error = NN_IDENTITY_OPENSSL_FAIL;
 		goto done;
 	}
 	p = der;
 	i2d_ECDSA_SIG(es, &p);
 	md = EVP_MD_CTX_new();
 	if (!md || EVP_DigestVerifyInit(md, NULL, EVP_sha384(), NULL, key) != 1 || EVP_DigestVerify(md, der, (size_t)der_len, (const unsigned char *)input, input_len) != 1) {
-		error = 4;
+		error = NN_IDENTITY_BAD_SIGNATURE;
 	}
 
 done:
@@ -848,29 +864,28 @@ done:
 	return error;
 }
 
-static EVP_PKEY *cpk_from_any(struct mg_str payload)
+static EVP_PKEY *cpk_from_any(nn_str payload)
 {
-	int len = 0;
-	int off = mg_json_get(payload, "$.cpk", &len);
-	if (off < 0) {
+	nn_str cpk;
+	if (!nn_json_find(payload, "$.cpk", &cpk)) {
 		return NULL;
 	}
-	if (payload.buf[off] == '"') {
+	if (cpk.buf[0] == '"') {
 		return nn_cpk_from_jwk(payload);
 	}
-	if (payload.buf[off] != '{') {
+	if (cpk.buf[0] != '{') {
 		return NULL;
 	}
 
-	char *kty = mg_json_get_str(payload, "$.cpk.kty");
-	char *crv = mg_json_get_str(payload, "$.cpk.crv");
-	char *x = mg_json_get_str(payload, "$.cpk.x");
-	char *y = mg_json_get_str(payload, "$.cpk.y");
+	char *kty = nn_json_str(payload, "$.cpk.kty");
+	char *crv = nn_json_str(payload, "$.cpk.crv");
+	char *x = nn_json_str(payload, "$.cpk.x");
+	char *y = nn_json_str(payload, "$.cpk.y");
 	EVP_PKEY *key = NULL;
 	unsigned char point[97] = {0}, xb[64] = {0}, yb[64] = {0};
 	if (kty && crv && x && y && !strcmp(kty, "EC") && !strcmp(crv, "P-384")
-		&& mg_base64url_decode(x, strlen(x), (char *)xb, sizeof(xb)) == 48
-		&& mg_base64url_decode(y, strlen(y), (char *)yb, sizeof(yb)) == 48) {
+		&& nn_base64url_decode(x, strlen(x), xb, sizeof(xb)) == 48
+		&& nn_base64url_decode(y, strlen(y), yb, sizeof(yb)) == 48) {
 		point[0] = 0x04;
 		memcpy(point + 1, xb, 48);
 		memcpy(point + 49, yb, 48);
@@ -889,10 +904,10 @@ static EVP_PKEY *cpk_from_any(struct mg_str payload)
 		OSSL_PARAM_BLD_free(bld);
 		EVP_PKEY_CTX_free(ctx);
 	}
-	mg_free(kty);
-	mg_free(crv);
-	mg_free(x);
-	mg_free(y);
+	free(kty);
+	free(crv);
+	free(x);
+	free(y);
 	return key;
 }
 
@@ -916,86 +931,83 @@ bool nn_key_fingerprint(EVP_PKEY *key, char *out, size_t out_size)
 	return true;
 }
 
-int nn_verify_server_identity(const char *identity_b64, size_t identity_b64_len, const char *fingerprints_json, size_t fingerprints_json_len, char *fingerprint_out, size_t fingerprint_size)
+NnIdentityError nn_verify_server_identity(const char *identity_b64, size_t identity_b64_len, const char *fingerprints_json, size_t fingerprints_json_len, char *fingerprint_out, size_t fingerprint_size)
 {
-	int error = 0;
+	NnIdentityError error = NN_IDENTITY_OK;
 	char *envelope = NULL, *assertion = NULL, *token = NULL, *fingerprints = NULL, *alg = NULL;
-	char hdr_buf[256] = {0}, pld_buf[2048] = {0};
+	char hdr_buf[1024] = {0}, pld_buf[8192] = {0};
 	EVP_PKEY *cpk = NULL;
 
 	envelope = (char *)malloc(identity_b64_len + 1);
 	if (!envelope) {
-		return 1;
+		return NN_IDENTITY_OUT_OF_MEMORY;
 	}
-	size_t envelope_len = mg_base64_decode(identity_b64, identity_b64_len, envelope, identity_b64_len + 1);
+	size_t envelope_len = nn_base64_decode(identity_b64, identity_b64_len, envelope, identity_b64_len + 1);
 	if (!envelope_len) {
-		error = 2;
+		error = NN_IDENTITY_BAD_ENCODING;
 		goto done;
 	}
-	assertion = mg_json_get_str(mg_str_n(envelope, envelope_len), "$.assertion");
+	assertion = nn_json_str(nn_str_n(envelope, envelope_len), "$.assertion");
 	if (!assertion) {
-		error = 3;
+		error = NN_IDENTITY_MISSING_FIELD;
 		goto done;
 	}
-	token = mg_json_get_str(mg_str(assertion), "$.token");
-	fingerprints = mg_json_get_str(mg_str(assertion), "$.fingerprints");
+	token = nn_json_str(nn_str_c(assertion), "$.token");
+	fingerprints = nn_json_str(nn_str_c(assertion), "$.fingerprints");
 	if (!token || !fingerprints) {
-		error = 4;
+		error = NN_IDENTITY_MISSING_FIELD;
 		goto done;
 	}
 
-	struct mg_str t_hdr = {0}, t_pld = {0}, t_sig = {0};
-	if (nn_extract_jwt(mg_str(token), &t_hdr, &t_pld, &t_sig)) {
-		error = 5;
+	nn_str t_hdr = {0}, t_pld = {0}, t_sig = {0};
+	if ((error = nn_extract_jwt(nn_str_c(token), &t_hdr, &t_pld, &t_sig)) != NN_IDENTITY_OK) {
 		goto done;
 	}
-	size_t hdr_len = mg_base64url_decode(t_hdr.buf, t_hdr.len, hdr_buf, sizeof(hdr_buf));
-	size_t pld_len = mg_base64url_decode(t_pld.buf, t_pld.len, pld_buf, sizeof(pld_buf));
+	size_t hdr_len = nn_base64url_decode(t_hdr.buf, t_hdr.len, hdr_buf, sizeof(hdr_buf));
+	size_t pld_len = nn_base64url_decode(t_pld.buf, t_pld.len, pld_buf, sizeof(pld_buf));
 	if (!hdr_len || !pld_len) {
-		error = 6;
+		error = NN_IDENTITY_BAD_ENCODING;
 		goto done;
 	}
-	alg = mg_json_get_str(mg_str_n(hdr_buf, hdr_len), "$.alg");
+	alg = nn_json_str(nn_str_n(hdr_buf, hdr_len), "$.alg");
 	if (!alg || strcmp(alg, "ES384")) {
-		error = 7;
+		error = NN_IDENTITY_WRONG_ALGORITHM;
 		goto done;
 	}
 
-	struct mg_str payload = mg_str_n(pld_buf, pld_len);
+	nn_str payload = nn_str_n(pld_buf, pld_len);
 	cpk = cpk_from_any(payload);
 	if (!cpk) {
-		error = 8;
+		error = NN_IDENTITY_BAD_CPK;
 		goto done;
 	}
-	if (nn_verify_es384(cpk, token, t_hdr.len + 1 + t_pld.len, t_sig)) {
-		error = 9;
+	if ((error = nn_verify_es384(cpk, token, t_hdr.len + 1 + t_pld.len, t_sig)) != NN_IDENTITY_OK) {
 		goto done;
 	}
+	nn_str exp_token;
 	double exp = 0;
-	if (!mg_json_get_num(payload, "$.exp", &exp) || !exp_valid(exp)) {
-		error = 10;
+	if (nn_json_find(payload, "$.exp", &exp_token) && (!nn_json_num(payload, "$.exp", &exp) || !exp_valid(exp))) {
+		error = NN_IDENTITY_EXPIRED;
 		goto done;
 	}
 
-	struct mg_str f_hdr = {0}, f_pld = {0}, f_sig = {0};
-	if (nn_extract_jws(mg_str(fingerprints), &f_hdr, &f_pld, &f_sig)) {
-		error = 11;
+	nn_str f_hdr = {0}, f_pld = {0}, f_sig = {0};
+	if ((error = nn_extract_jws(nn_str_c(fingerprints), &f_hdr, &f_pld, &f_sig)) != NN_IDENTITY_OK) {
 		goto done;
 	}
-	if (nn_verify_fingerprints_jws(f_hdr, f_sig, fingerprints_json, fingerprints_json_len, cpk)) {
-		error = 12;
+	if ((error = nn_verify_fingerprints_jws(f_hdr, f_sig, fingerprints_json, fingerprints_json_len, cpk)) != NN_IDENTITY_OK) {
 		goto done;
 	}
 
 	if (fingerprint_out && !nn_key_fingerprint(cpk, fingerprint_out, fingerprint_size)) {
-		error = 13;
+		error = NN_IDENTITY_OPENSSL_FAIL;
 	}
 done:
 	EVP_PKEY_free(cpk);
-	mg_free(alg);
-	mg_free(token);
-	mg_free(fingerprints);
-	mg_free(assertion);
+	free(alg);
+	free(token);
+	free(fingerprints);
+	free(assertion);
 	free(envelope);
 	return error;
 }

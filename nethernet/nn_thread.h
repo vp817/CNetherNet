@@ -26,6 +26,7 @@
 #pragma once
 
 #if defined(_WIN32) || defined(__WIN32__) || defined(_WIN64)
+#include <winsock2.h>
 #include <windows.h>
 
 #define NN_THREAD_RETURN DWORD WINAPI
