@@ -165,6 +165,7 @@ typedef struct
 
 bool nn_url_parse(const char *url, NnUrl *out);
 bool nn_client_open(NnClient *c, const NnUrl *url, X509_STORE *ca_store, int timeout_ms, const atomic_bool *cancel);
+void nn_client_finish(NnClient *c, int timeout_ms);
 void nn_client_close(NnClient *c);
 bool nn_client_send(NnClient *c, const char *data, size_t len);
 int nn_client_recv(NnClient *c, char *data, size_t cap);

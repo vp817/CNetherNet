@@ -1081,6 +1081,18 @@ bool nn_client_open(NnClient *c, const NnUrl *url, X509_STORE *ca_store, int tim
 	return client_connect(c, url) && (!url->https || client_tls_start(c, url->host, ca_store));
 }
 
+void nn_client_finish(NnClient *c, int timeout_ms)
+{
+	char data[4096];
+	c->cancel = NULL;
+	c->deadline = nn_now_ms() + (uint64_t)timeout_ms;
+	shutdown(c->fd, NN_SHUT_WR);
+	bool more = true;
+	while (more && nn_now_ms() < c->deadline) {
+		more = client_recv_raw(c, data, sizeof(data)) > 0;
+	}
+}
+
 void nn_client_close(NnClient *c)
 {
 	SSL_free(c->ssl);

@@ -36,6 +36,7 @@
 #define NN_WS_MAX_FRAME_HEAD 14
 #define NN_WS_MAX_CONTROL 125
 #define NN_WS_WRITE_TIMEOUT_MS 5000
+#define NN_WS_CLOSE_TIMEOUT_MS 500
 
 typedef enum
 {
@@ -392,8 +393,8 @@ void nn_ws_close(NnWs *ws)
 	if (!ws) {
 		return;
 	}
-	if (!ws->failed) {
-		send_frame(ws, NN_WS_CLOSE, nn_str_n("", 0));
+	if (!ws->failed && send_frame(ws, NN_WS_CLOSE, nn_str_n("", 0))) {
+		nn_client_finish(&ws->client, NN_WS_CLOSE_TIMEOUT_MS);
 	}
 	nn_client_close(&ws->client);
 	nn_buf_free(&ws->in);

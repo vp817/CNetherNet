@@ -63,6 +63,7 @@ typedef struct
 	atomic_bool silent;
 	atomic_int pongs;
 	atomic_int closes;
+	atomic_bool slow;
 	atomic_int unmasked;
 	nn_socket_t listener;
 	nn_socket_t fd;
@@ -487,6 +488,9 @@ static NN_THREAD_RETURN service_thread(void *arg)
 			continue;
 		}
 		if (open && FD_ISSET(fd, &reading)) {
+			if (atomic_load(&service.slow)) {
+				nn_thread_sleep_ms(50);
+			}
 			receive();
 		}
 		if (FD_ISSET(service.listener, &reading)) {
@@ -815,6 +819,21 @@ static void test_client(void)
 	free(client);
 }
 
+static void test_stop(void)
+{
+	int closes = atomic_load(&service.closes);
+	atomic_store(&service.slow, true);
+	send_text(format("{\"jsonrpc\":\"2.0\",\"id\":#,\"result\":#}", "9999", "null"));
+	nn_signaling_stop(server);
+	check(nn_signaling_status(server) == NN_SIGNALING_OFF, "stop");
+	for (uint64_t end = nn_now_ms() + 2000; nn_now_ms() < end && atomic_load(&service.closes) == closes;) {
+		nn_thread_sleep_ms(2);
+	}
+	int closes_after = atomic_load(&service.closes);
+	check(closes_after == closes + 1, "the service gets the goodbye");
+	atomic_store(&service.slow, false);
+}
+
 int main(void)
 {
 	server = (NetherNet *)calloc(1, sizeof(NetherNet));
@@ -827,11 +846,8 @@ int main(void)
 	test_join();
 	test_frames();
 	test_rpc();
-	int closes = atomic_load(&service.closes);
-	nn_signaling_stop(server);
-	nn_thread_sleep_ms(200);
-	int closes_after = atomic_load(&service.closes), unmasked = atomic_load(&service.unmasked);
-	check(closes_after == closes + 1 && nn_signaling_status(server) == NN_SIGNALING_OFF, "stop");
+	test_stop();
+	int unmasked = atomic_load(&service.unmasked);
 	check(!unmasked, "masked frames");
 	test_filter();
 	test_client();
