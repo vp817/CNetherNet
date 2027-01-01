@@ -48,6 +48,8 @@ typedef atomic_size_t nn_atomic_size;
 #define NN_HANDSHAKE_TIMEOUT_SEC 15
 #define NN_MAX_GATHERING_MS 3000
 #define NN_DRAIN_TIMEOUT_MS 3000
+#define NN_DRAIN_GRACE_MS 100
+#define NN_DRAIN_CLOSE_MS 1000
 #define NN_OPERATOR_TOKEN_TTL_SEC (30LL * 24 * 60 * 60)
 #define NN_TOKEN_CLOCK_LEEWAY_SEC 60
 #define NN_MAX_ADVERTISE_ADDRESSES 8
@@ -204,6 +206,7 @@ typedef struct
 	NetherNetConnection *_conn_buckets[NN_CONN_BUCKETS];
 	NetherNetConnection *_signal_buckets[NN_SIGNAL_BUCKETS];
 	NetherNetConnection *_unanswered;
+	NetherNetConnection *_draining;
 	uint64_t _next_connection_id;
 
 	nn_mutex_t _limits_mtx;

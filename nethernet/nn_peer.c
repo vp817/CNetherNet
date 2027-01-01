@@ -122,6 +122,7 @@ typedef struct _NetherNetConnection
 
 	bool drain;
 	uint64_t drain_deadline;
+	uint64_t drain_sent_ms;
 
 	int64_t message_tokens;
 	uint64_t message_tokens_ms;
@@ -140,6 +141,7 @@ typedef struct _NetherNetConnection
 	struct _NetherNetConnection *bucket_next;
 	struct _NetherNetConnection *signal_next;
 	struct _NetherNetConnection *unanswered_next;
+	struct _NetherNetConnection *draining_next;
 } NetherNetConnection;
 
 static void close_connection(NetherNetConnection *conn);
@@ -1220,6 +1222,13 @@ static void unlink_lookups(NetherNet *nn, NetherNetConnection *conn)
 	if (*link) {
 		*link = conn->unanswered_next;
 	}
+	link = &nn->_draining;
+	while (*link && *link != conn) {
+		link = &(*link)->draining_next;
+	}
+	if (*link) {
+		*link = conn->draining_next;
+	}
 }
 
 static bool within_limits_locked(const NetherNet *nn, const NnIpCount *count)
@@ -1997,6 +2006,41 @@ static void send_ready_answers(NetherNet *nn)
 	nn_mutex_unlock(&nn->_conns_mtx);
 }
 
+static bool ready_to_close(NetherNetConnection *conn, uint64_t now)
+{
+	if (!conn->drain_sent_ms && rtcGetBufferedAmount(atomic_load(&conn->reliable_dc)) <= 0) {
+		conn->drain_sent_ms = now;
+	}
+	return (conn->drain_sent_ms && now - conn->drain_sent_ms >= NN_DRAIN_GRACE_MS) || now + NN_DRAIN_CLOSE_MS >= conn->drain_deadline;
+}
+
+static bool close_drained(NetherNet *nn)
+{
+	uint64_t now = nn_now_ms();
+	nn_mutex_lock(&nn->_conns_mtx);
+	NetherNetConnection **link = &nn->_draining;
+	while (*link) {
+		NetherNetConnection *conn = *link;
+		if (ready_to_close(conn, now)) {
+			*link = conn->draining_next;
+			rtcClosePeerConnection(conn->pc);
+		} else {
+			link = &conn->draining_next;
+		}
+	}
+	bool left = nn->_draining != NULL;
+	nn_mutex_unlock(&nn->_conns_mtx);
+	return left;
+}
+
+static void start_drain(NetherNet *nn, NetherNetConnection *conn)
+{
+	conn->drain = true;
+	conn->drain_deadline = nn_now_ms() + NN_DRAIN_TIMEOUT_MS;
+	conn->draining_next = nn->_draining;
+	nn->_draining = conn;
+}
+
 static bool http_worker_step(NetherNet *nn)
 {
 	nn_mutex_lock(&nn->_http_mtx);
@@ -2008,6 +2052,7 @@ static bool http_worker_step(NetherNet *nn)
 			nn_lan_poll(nn->_lan, &handler);
 		}
 		send_ready_answers(nn);
+		close_drained(nn);
 	}
 	nn_mutex_unlock(&nn->_http_mtx);
 	return running;
@@ -2093,6 +2138,7 @@ NetherNetResult nn_peer_init(NetherNet *nn)
 	memset(nn->_conn_buckets, 0, sizeof(nn->_conn_buckets));
 	memset(nn->_signal_buckets, 0, sizeof(nn->_signal_buckets));
 	nn->_unanswered = NULL;
+	nn->_draining = NULL;
 	nn->_next_connection_id = 0;
 	nn->_events_head = nn->_events_tail = NULL;
 	nn->_events_bytes = 0;
@@ -2450,10 +2496,6 @@ bool nn_update_cycle(NetherNet *nn)
 			close_connection(conn);
 		}
 		if (atomic_load(&conn->closed) && conn->drain && !atomic_load(&conn->pc_closed)) {
-			if (!conn->drain_deadline) {
-				conn->drain_deadline = now + NN_DRAIN_TIMEOUT_MS;
-				rtcClosePeerConnection(conn->pc);
-			}
 			if (now < conn->drain_deadline) {
 				link = &conn->next;
 				continue;
@@ -2592,7 +2634,9 @@ NetherNetResult nn_disconnect(NetherNet *nn, uint64_t connection_id)
 	nn_mutex_lock(&nn->_conns_mtx);
 	NetherNetConnection *conn = find_connection(nn, connection_id);
 	if (conn) {
-		conn->drain = conn->drain || (atomic_load(&conn->connected) && !atomic_load(&conn->closed));
+		if (atomic_load(&conn->connected) && !atomic_load(&conn->closed)) {
+			start_drain(nn, conn);
+		}
 		close_connection(conn);
 	}
 	nn_mutex_unlock(&nn->_conns_mtx);
@@ -2601,16 +2645,13 @@ NetherNetResult nn_disconnect(NetherNet *nn, uint64_t connection_id)
 
 static void drain_all(NetherNet *nn)
 {
-	uint64_t deadline = nn_now_ms() + NN_DRAIN_TIMEOUT_MS;
 	for (NetherNetConnection *conn = nn->_conns; conn; conn = conn->next) {
-		if (!conn->drain && atomic_load(&conn->connected) && !atomic_load(&conn->closed)) {
-			conn->drain = true;
+		if (atomic_load(&conn->connected) && !atomic_exchange(&conn->closed, true)) {
+			start_drain(nn, conn);
 		}
-		if (conn->drain && !conn->drain_deadline) {
-			conn->drain_deadline = deadline;
-			atomic_store(&conn->closed, true);
-			rtcClosePeerConnection(conn->pc);
-		}
+	}
+	while (close_drained(nn)) {
+		nn_thread_sleep_ms(1);
 	}
 	for (NetherNetConnection *conn = nn->_conns; conn; conn = conn->next) {
 		while (conn->drain && !atomic_load(&conn->pc_closed) && nn_now_ms() < conn->drain_deadline) {
@@ -2646,7 +2687,7 @@ NetherNetResult nn_destroy(NetherNet *nn)
 
 	drain_all(nn);
 	NetherNetConnection *conn = nn->_conns;
-	nn->_conns = nn->_unanswered = NULL;
+	nn->_conns = nn->_unanswered = nn->_draining = NULL;
 	memset(nn->_conn_buckets, 0, sizeof(nn->_conn_buckets));
 	memset(nn->_signal_buckets, 0, sizeof(nn->_signal_buckets));
 	while (conn) {
